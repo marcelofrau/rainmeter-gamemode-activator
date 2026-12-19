@@ -22,9 +22,12 @@ void logger_log(Logger *log, const char *fmt, ...) {
     va_start(args, fmt);
 
     if (log->console) {
+        va_list args_copy;
+        va_copy(args_copy, args);
         printf("[%s] ", timestamp);
-        vprintf(fmt, args);
+        vprintf(fmt, args_copy);
         printf("\n");
+        va_end(args_copy);
     }
 
     if (log->file) {

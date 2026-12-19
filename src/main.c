@@ -1,30 +1,43 @@
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "detector.h"
 #include "logger.h"
+#include "process_mgr.h"
+#include "about_dlg.h"
 #include "resource.h"
 
 #ifndef VERSION
 #define VERSION "0.0.0"
 #endif
 
-#define WM_TRAYICON   (WM_APP + 1)
-#define ID_TRAY_TOGGLE 1001
-#define ID_TRAY_ABOUT 1002
-#define ID_TRAY_QUIT  1003
-#define TIMER_POLL    1
+#define WM_TRAYICON       (WM_APP + 1)
+#define ID_TRAY_TOGGLE    1001
+#define ID_TRAY_PROC_MGR  1002
+#define ID_TRAY_EDIT_BLK  1003
+#define ID_TRAY_EDIT_WHT  1004
+#define ID_TRAY_RELOAD    1005
+#define ID_TRAY_ABOUT     1006
+#define ID_TRAY_QUIT      1007
+#define TIMER_POLL        1
 
 static Logger log;
 static NOTIFYICONDATAA nid;
 static HINSTANCE hInst;
+static HWND main_hwnd = NULL;
+static HICON hIconSleep = NULL;
+static HICON hIconGame = NULL;
 static bool game_active = false;
 static GameInfo current_info;
+static char last_detected_proc[MAX_PROCESS_NAME];
 static int poll_interval = 2000;
 static char logfile_path[MAX_PATH] = "gamemode.log";
 static char marker_path[MAX_PATH * 2];
+static char whitelist_path[MAX_PATH * 2];
+static char blacklist_path[MAX_PATH * 2];
 static HANDLE hMarkerProcess = NULL;
 static bool verbose = false;
 static bool manual_override = false;
@@ -33,11 +46,12 @@ static const char *flags_to_string(int flags) {
     static char buf[128];
     buf[0] = '\0';
 
-    if (flags & GAME_FLAG_FULLSCREEN) strcat(buf, "fullscreen ");
-    if (flags & GAME_FLAG_TOPMOST)    strcat(buf, "topmost ");
-    if (flags & GAME_FLAG_DX_LOADED)  strcat(buf, "dx ");
-    if (flags & GAME_FLAG_NO_CAPTION) strcat(buf, "borderless ");
-    if (flags & GAME_FLAG_HAS_GINPUT) strcat(buf, "input ");
+    if (flags & GAME_FLAG_FULLSCREEN)  strcat(buf, "fullscreen ");
+    if (flags & GAME_FLAG_TOPMOST)     strcat(buf, "topmost ");
+    if (flags & GAME_FLAG_DX_LOADED)   strcat(buf, "dx ");
+    if (flags & GAME_FLAG_NO_CAPTION)  strcat(buf, "borderless ");
+    if (flags & GAME_FLAG_HAS_GINPUT)  strcat(buf, "input ");
+    if (flags & GAME_FLAG_GAME_ENGINE) strcat(buf, "engine ");
 
     size_t len = strlen(buf);
     if (len > 0) buf[len - 1] = '\0';
@@ -46,10 +60,12 @@ static const char *flags_to_string(int flags) {
 
 static void update_tray_icon(HWND hwnd, bool active) {
     (void)hwnd;
-    nid.hIcon = LoadIconA(hInst, MAKEINTRESOURCEA(active ? IDI_GAMEMODE : IDI_SLEEP));
-    if (active && current_info.processName[0]) {
+    nid.hIcon = active ? hIconGame : hIconSleep;
+    if (active && game_active && current_info.processName[0]) {
         snprintf(nid.szTip, sizeof(nid.szTip),
                  "Game Mode: %.100s", current_info.processName);
+    } else if (active && manual_override) {
+        strcpy(nid.szTip, "Game Mode (Manual)");
     } else {
         strcpy(nid.szTip, "Game Mode Activator");
     }
@@ -85,11 +101,90 @@ static void kill_marker(void) {
     logger_log(&log, "<< Terminated marker process");
 }
 
+static void evaluate_game_state(HWND hwnd) {
+    GameInfo info;
+    bool detected = detect_game(&info);
+
+    if (detected && info.processName[0]) {
+        strncpy(last_detected_proc, info.processName, sizeof(last_detected_proc) - 1);
+        last_detected_proc[sizeof(last_detected_proc) - 1] = '\0';
+    }
+
+    if (manual_override) {
+        if (detected) {
+            game_active = true;
+            current_info = info;
+        } else {
+            game_active = false;
+        }
+        update_tray_icon(hwnd, true);
+        return;
+    }
+
+    if (detected && !game_active) {
+        game_active = true;
+        current_info = info;
+        update_tray_icon(hwnd, true);
+        spawn_marker();
+        logger_log(&log, ">> GAME STARTED: %s (PID: %lu, Title: \"%s\", Flags: %s)",
+                   info.processName, (unsigned long)info.pid,
+                   info.windowTitle, flags_to_string(info.flags));
+    } else if (!detected && game_active) {
+        game_active = false;
+        update_tray_icon(hwnd, false);
+        kill_marker();
+        logger_log(&log, "<< GAME STOPPED: %s (PID: %lu)",
+                   current_info.processName, (unsigned long)current_info.pid);
+    } else if (detected && game_active && info.pid != current_info.pid) {
+        kill_marker();
+        logger_log(&log, "<< GAME STOPPED: %s (PID: %lu)",
+                   current_info.processName, (unsigned long)current_info.pid);
+        current_info = info;
+        update_tray_icon(hwnd, true);
+        spawn_marker();
+        logger_log(&log, ">> GAME STARTED: %s (PID: %lu, Title: \"%s\", Flags: %s)",
+                   info.processName, (unsigned long)info.pid,
+                   info.windowTitle, flags_to_string(info.flags));
+    }
+}
+
+static void reload_lists(HWND hwnd) {
+    int wc = whitelist_load(whitelist_path);
+    int bc = blacklist_load(blacklist_path);
+    logger_log(&log, "Reloaded lists (whitelist: %d, blacklist: %d)", wc, bc);
+    if (hwnd) {
+        evaluate_game_state(hwnd);
+    }
+}
+
+static void on_process_mgr_lists_changed(void) {
+    reload_lists(main_hwnd);
+}
+
+static void open_list_in_editor(HWND hwnd, const char *path, bool is_whitelist) {
+    if (!list_ensure_file(path, is_whitelist)) {
+        MessageBoxA(hwnd, "Failed to create list file.", "Game Mode Activator", MB_ICONERROR);
+        return;
+    }
+
+    HINSTANCE res = ShellExecuteA(NULL, "open", path, NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)res <= 32) {
+        ShellExecuteA(NULL, "open", "notepad.exe", path, NULL, SW_SHOWNORMAL);
+    }
+    logger_log(&log, "Opened %s in editor: %s",
+               is_whitelist ? "whitelist" : "blacklist", path);
+}
+
 static void show_context_menu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     bool effective = game_active || manual_override;
     AppendMenuA(menu, MF_STRING, ID_TRAY_TOGGLE,
                 effective ? "Disable Game Mode" : "Enable Game Mode");
+    AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(menu, MF_STRING, ID_TRAY_PROC_MGR, "Manage Process Lists...");
+    AppendMenuA(menu, MF_STRING, ID_TRAY_EDIT_BLK, "Edit Blacklist");
+    AppendMenuA(menu, MF_STRING, ID_TRAY_EDIT_WHT, "Edit Whitelist");
+    AppendMenuA(menu, MF_STRING, ID_TRAY_RELOAD,   "Reload Lists");
     AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(menu, MF_STRING, ID_TRAY_ABOUT, "About");
     AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
@@ -103,49 +198,31 @@ static void show_context_menu(HWND hwnd) {
     DestroyMenu(menu);
 }
 
-static INT_PTR CALLBACK about_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    (void)lParam;
-    switch (msg) {
-        case WM_INITDIALOG: {
-            char ver[32];
-            snprintf(ver, sizeof(ver), "v%s", VERSION);
-            SetDlgItemTextA(hwnd, IDC_ABOUT_NAME, "Game Mode Activator");
-            SetDlgItemTextA(hwnd, IDC_ABOUT_LIC, "MIT License");
-            SetDlgItemTextA(hwnd, IDC_ABOUT_VER, ver);
-            return TRUE;
-        }
-        case WM_COMMAND:
-            if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
-                EndDialog(hwnd, LOWORD(wParam));
-                return TRUE;
-            }
-            break;
-    }
-    return FALSE;
-}
-
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
+            main_hwnd = hwnd;
+
             char exe_path[MAX_PATH];
             GetModuleFileNameA(NULL, exe_path, sizeof(exe_path));
             char *sep = strrchr(exe_path, '\\');
             if (sep) {
                 sep[1] = '\0';
                 snprintf(marker_path, sizeof(marker_path), "%sgamemode_active.exe", exe_path);
-
-                char whitelist_path[MAX_PATH * 2];
                 snprintf(whitelist_path, sizeof(whitelist_path), "%sgamemode_whitelist.txt", exe_path);
-                whitelist_load(whitelist_path);
-
-                char blacklist_path[MAX_PATH * 2];
                 snprintf(blacklist_path, sizeof(blacklist_path), "%sgamemode_blacklist.txt", exe_path);
-                blacklist_load(blacklist_path);
             } else {
                 strcpy(marker_path, "gamemode_active.exe");
-                whitelist_load("gamemode_whitelist.txt");
-                blacklist_load("gamemode_blacklist.txt");
+                strcpy(whitelist_path, "gamemode_whitelist.txt");
+                strcpy(blacklist_path, "gamemode_blacklist.txt");
             }
+
+            int wc = whitelist_load(whitelist_path);
+            int bc = blacklist_load(blacklist_path);
+            logger_log(&log, "Loaded lists (whitelist: %d, blacklist: %d)", wc, bc);
+
+            hIconSleep = LoadIconA(hInst, MAKEINTRESOURCEA(IDI_SLEEP));
+            hIconGame  = LoadIconA(hInst, MAKEINTRESOURCEA(IDI_GAMEMODE));
 
             ZeroMemory(&nid, sizeof(nid));
             nid.cbSize = sizeof(NOTIFYICONDATAA);
@@ -153,65 +230,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             nid.uID = 1;
             nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             nid.uCallbackMessage = WM_TRAYICON;
-            nid.hIcon = LoadIconA(hInst, MAKEINTRESOURCEA(IDI_SLEEP));
+            nid.hIcon = hIconSleep;
             strcpy(nid.szTip, "Game Mode Activator");
             Shell_NotifyIconA(NIM_ADD, &nid);
 
             SetTimer(hwnd, TIMER_POLL, poll_interval, NULL);
-
-            GameInfo info;
-            if (detect_game(&info)) {
-                game_active = true;
-                current_info = info;
-                update_tray_icon(hwnd, true);
-                spawn_marker();
-                logger_log(&log, ">> GAME STARTED: %s (PID: %lu, Title: \"%s\", Flags: %s)",
-                           info.processName, (unsigned long)info.pid,
-                           info.windowTitle, flags_to_string(info.flags));
-            }
+            evaluate_game_state(hwnd);
             break;
         }
 
         case WM_TIMER: {
             if (wParam != TIMER_POLL) break;
-            GameInfo info;
-            bool detected = detect_game(&info);
-
-            if (manual_override) {
-                if (detected) {
-                    game_active = true;
-                    current_info = info;
-                } else {
-                    game_active = false;
-                }
-                break;
-            }
-
-            if (detected && !game_active) {
-                game_active = true;
-                current_info = info;
-                update_tray_icon(hwnd, true);
-                spawn_marker();
-                logger_log(&log, ">> GAME STARTED: %s (PID: %lu, Title: \"%s\", Flags: %s)",
-                           info.processName, (unsigned long)info.pid,
-                           info.windowTitle, flags_to_string(info.flags));
-            } else if (!detected && game_active) {
-                game_active = false;
-                update_tray_icon(hwnd, false);
-                kill_marker();
-                logger_log(&log, "<< GAME STOPPED: %s (PID: %lu)",
-                           current_info.processName, (unsigned long)current_info.pid);
-            } else if (detected && game_active && info.pid != current_info.pid) {
-                kill_marker();
-                logger_log(&log, "<< GAME STOPPED: %s (PID: %lu)",
-                           current_info.processName, (unsigned long)current_info.pid);
-                current_info = info;
-                update_tray_icon(hwnd, true);
-                spawn_marker();
-                logger_log(&log, ">> GAME STARTED: %s (PID: %lu, Title: \"%s\", Flags: %s)",
-                           info.processName, (unsigned long)info.pid,
-                           info.windowTitle, flags_to_string(info.flags));
-            }
+            evaluate_game_state(hwnd);
             break;
         }
 
@@ -229,20 +259,43 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                         if (!game_active) {
                             kill_marker();
                             update_tray_icon(hwnd, false);
+                        } else {
+                            update_tray_icon(hwnd, true);
                         }
                         logger_log(&log, "Manual override disabled");
                     } else {
                         manual_override = true;
                         if (!game_active) {
                             spawn_marker();
-                            update_tray_icon(hwnd, true);
                         }
+                        update_tray_icon(hwnd, true);
                         logger_log(&log, "Manual override enabled");
                     }
                     break;
                 }
+                case ID_TRAY_PROC_MGR: {
+                    ProcessMgrConfig cfg;
+                    cfg.hInst = hInst;
+                    cfg.hwndParent = hwnd;
+                    cfg.whitelist_path = whitelist_path;
+                    cfg.blacklist_path = blacklist_path;
+                    cfg.last_detected = last_detected_proc;
+                    cfg.on_lists_changed = on_process_mgr_lists_changed;
+                    process_mgr_open(&cfg);
+                    break;
+                }
+                case ID_TRAY_EDIT_BLK:
+                    open_list_in_editor(hwnd, blacklist_path, false);
+                    break;
+                case ID_TRAY_EDIT_WHT:
+                    open_list_in_editor(hwnd, whitelist_path, true);
+                    break;
+                case ID_TRAY_RELOAD:
+                    reload_lists(hwnd);
+                    process_mgr_refresh();
+                    break;
                 case ID_TRAY_ABOUT:
-                    DialogBoxA(hInst, MAKEINTRESOURCEA(IDD_ABOUT), hwnd, about_dlg_proc);
+                    about_dlg_show(hInst, hwnd, VERSION);
                     break;
                 case ID_TRAY_QUIT:
                     DestroyWindow(hwnd);
@@ -252,6 +305,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
 
         case WM_DESTROY: {
+            process_mgr_close();
             bool effective = game_active || manual_override;
             if (effective) {
                 logger_log(&log, "<< Shutting down with game mode active");
@@ -266,6 +320,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     return DefWindowProcA(hwnd, msg, wParam, lParam);
 }
 
+static bool match_flag(const char *p, const char *flag) {
+    size_t len = strlen(flag);
+    if (strncmp(p, flag, len) != 0) return false;
+    char next = p[len];
+    return next == '\0' || next == ' ' || next == '\t';
+}
+
 static bool parse_cmdline(LPSTR lpCmdLine) {
     bool once = false;
     char *p = lpCmdLine;
@@ -273,15 +334,15 @@ static bool parse_cmdline(LPSTR lpCmdLine) {
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '\0') break;
 
-        if (strncmp(p, "--interval", 10) == 0) {
+        if (match_flag(p, "--interval")) {
             p += 10;
             while (*p == ' ' || *p == '\t') p++;
             if (*p) {
                 poll_interval = atoi(p) * 1000;
                 if (poll_interval < 100) poll_interval = 100;
-                while (*p && *p != ' ') p++;
+                while (*p && *p != ' ' && *p != '\t') p++;
             }
-        } else if (strncmp(p, "--logfile", 9) == 0) {
+        } else if (match_flag(p, "--logfile")) {
             p += 9;
             while (*p == ' ' || *p == '\t') p++;
             if (*p) {
@@ -290,18 +351,21 @@ static bool parse_cmdline(LPSTR lpCmdLine) {
                     logfile_path[i++] = *p++;
                 logfile_path[i] = '\0';
             }
-        } else if (strcmp(p, "--once") == 0) {
+        } else if (match_flag(p, "--once")) {
             once = true;
             p += 6;
-        } else if (strcmp(p, "-v") == 0 || strcmp(p, "--verbose") == 0) {
+        } else if (match_flag(p, "-v")) {
             verbose = true;
-            p += (p[1] == '-' ? 9 : 2);
-        } else if (strcmp(p, "--version") == 0) {
+            p += 2;
+        } else if (match_flag(p, "--verbose")) {
+            verbose = true;
+            p += 9;
+        } else if (match_flag(p, "--version")) {
             char buf[128];
             snprintf(buf, sizeof(buf), "rainmeter-gamemode-activator v%s", VERSION);
             MessageBoxA(NULL, buf, "Version", MB_OK);
             exit(0);
-        } else if (strcmp(p, "--help") == 0) {
+        } else if (match_flag(p, "--help")) {
             MessageBoxA(NULL,
                 "Usage: gamemode.exe [options]\n\n"
                 "--interval N   Polling interval in seconds (default: 2)\n"
@@ -313,7 +377,7 @@ static bool parse_cmdline(LPSTR lpCmdLine) {
                 "Help", MB_OK);
             exit(0);
         } else {
-            p++;
+            while (*p && *p != ' ' && *p != '\t') p++;
         }
     }
     return once;
@@ -325,17 +389,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     (void)nCmdShow;
     hInst = hInstance;
 
-    HANDLE hMutex = CreateMutexA(NULL, FALSE, "Local\\RainmeterGameModeActivator");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(hMutex);
-        if (verbose) {
-            AllocConsole();
-            printf("Another instance is already running.\n");
-        }
-        return 0;
-    }
-
     bool once = parse_cmdline(lpCmdLine);
+
+    HANDLE hMutex = NULL;
+    if (!once) {
+        hMutex = CreateMutexA(NULL, FALSE, "Local\\RainmeterGameModeActivator");
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            CloseHandle(hMutex);
+            if (verbose) {
+                AllocConsole();
+                freopen("CONOUT$", "w", stdout);
+                printf("Another instance is already running.\n");
+            }
+            return 0;
+        }
+    }
 
     if (!logger_init(&log, logfile_path)) {
         MessageBoxA(NULL, "Failed to open log file.", "Error", MB_ICONERROR);
@@ -355,6 +423,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     logger_log(&log, "Interval: %dms", poll_interval);
 
     if (once) {
+        char exe_path[MAX_PATH];
+        GetModuleFileNameA(NULL, exe_path, sizeof(exe_path));
+        char *sep = strrchr(exe_path, '\\');
+        if (sep) {
+            sep[1] = '\0';
+            snprintf(whitelist_path, sizeof(whitelist_path), "%sgamemode_whitelist.txt", exe_path);
+            snprintf(blacklist_path, sizeof(blacklist_path), "%sgamemode_blacklist.txt", exe_path);
+        } else {
+            strcpy(whitelist_path, "gamemode_whitelist.txt");
+            strcpy(blacklist_path, "gamemode_blacklist.txt");
+        }
+        whitelist_load(whitelist_path);
+        blacklist_load(blacklist_path);
+
         GameInfo info;
         bool detected = detect_game(&info);
         if (detected) {
@@ -372,6 +454,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         }
         logger_log(&log, "=== Game Mode Activator stopped ===");
         logger_close(&log);
+        if (hMutex) CloseHandle(hMutex);
         return 0;
     }
 
@@ -387,6 +470,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     if (!RegisterClassExA(&wc)) {
         logger_log(&log, "Failed to register window class");
         logger_close(&log);
+        CloseHandle(hMutex);
         return 1;
     }
 
@@ -396,16 +480,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     if (!hwnd) {
         logger_log(&log, "Failed to create window");
         logger_close(&log);
+        CloseHandle(hMutex);
         return 1;
     }
 
     MSG msg;
     while (GetMessageA(&msg, NULL, 0, 0)) {
+        HWND hDlg = process_mgr_get_hwnd();
+        if (hDlg && IsDialogMessageA(hDlg, &msg))
+            continue;
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }
 
     logger_log(&log, "=== Game Mode Activator stopped ===");
     logger_close(&log);
+    CloseHandle(hMutex);
     return (int)msg.wParam;
 }

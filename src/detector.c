@@ -2,15 +2,25 @@
 #include <psapi.h>
 #include <ctype.h>
 #include <stdio.h>
+#include <string.h>
+
+static void to_lower_copy(char *dst, size_t dst_size, const char *src) {
+    if (!dst || dst_size == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    while (src[i] && i < dst_size - 1) {
+        dst[i] = (char)tolower((unsigned char)src[i]);
+        i++;
+    }
+    dst[i] = '\0';
+}
 
 static bool str_contains_any_lower(const char *str, const char *substrings[], int count) {
     char lower[256];
-    int i = 0;
-    while (str[i] && i < (int)sizeof(lower) - 1) {
-        lower[i] = (char)tolower((unsigned char)str[i]);
-        i++;
-    }
-    lower[i] = '\0';
+    to_lower_copy(lower, sizeof(lower), str);
 
     for (int j = 0; j < count; j++) {
         if (strstr(lower, substrings[j]))
@@ -19,28 +29,37 @@ static bool str_contains_any_lower(const char *str, const char *substrings[], in
     return false;
 }
 
-static void check_process_modules(HANDLE hProcess, int *flags) {
+static bool check_process_modules(HANDLE hProcess, int *flags) {
     HMODULE modules[1024];
-    DWORD cbNeeded;
+    DWORD cbNeeded = 0;
 
-    if (!EnumProcessModules(hProcess, modules, sizeof(modules), &cbNeeded))
-        return;
+    if (!EnumProcessModulesEx(hProcess, modules, sizeof(modules), &cbNeeded, LIST_MODULES_ALL)) {
+        if (!EnumProcessModules(hProcess, modules, sizeof(modules), &cbNeeded))
+            return false;
+    }
 
     static const char *gfx_dlls[] = {
-        "d3d9", "d3d10", "d3d10core", "d3d11", "d3d12",
-        "dxgi", "opengl32", "vulkan-1", "vulkan-1-loader",
+        "ddraw", "d3d9", "d3d10", "d3d10core", "d3d11", "d3d12",
+        "opengl32", "vulkan-1",
     };
     static const char *game_input_dlls[] = {
-        "xinput1_3", "xinput1_4", "xinput9_1_0",
+        "xinput1_3", "xinput1_4", "xinput9_1_0", "xinputuap",
         "dinput8",
     };
-    static const char *extra_game_signals[] = {
-        "nvapi", "nvapi64", "amd_ags",
-        "opengl32",
-        "vulkan-1", "vulkan-1-loader",
+    static const char *game_engine_dlls[] = {
+        "unityplayer",
+        "lwjgl",
+        "steam_api",
+        "eossdk",
+        "fmodstudio", "fmod.dll", "fmod64.dll", "fmodex",
+        "bink2w",
+        "physx",
+        "sdl2.dll", "sdl3.dll",
+        "openal32", "soft_oal",
     };
 
-    int count = cbNeeded / sizeof(HMODULE);
+    DWORD maxBytes = cbNeeded < sizeof(modules) ? cbNeeded : (DWORD)sizeof(modules);
+    int count = (int)(maxBytes / sizeof(HMODULE));
     for (int i = 0; i < count; i++) {
         char name[MAX_PATH];
         if (!GetModuleBaseNameA(hProcess, modules[i], name, sizeof(name)))
@@ -52,45 +71,78 @@ static void check_process_modules(HANDLE hProcess, int *flags) {
         if (str_contains_any_lower(name, game_input_dlls, sizeof(game_input_dlls) / sizeof(game_input_dlls[0])))
             *flags |= GAME_FLAG_HAS_GINPUT;
 
-        if (str_contains_any_lower(name, extra_game_signals, sizeof(extra_game_signals) / sizeof(extra_game_signals[0])))
-            *flags |= GAME_FLAG_HAS_GINPUT;
+        if (str_contains_any_lower(name, game_engine_dlls, sizeof(game_engine_dlls) / sizeof(game_engine_dlls[0])))
+            *flags |= GAME_FLAG_GAME_ENGINE;
     }
+    return true;
 }
 
-static bool is_known_non_game(const char *name) {
+bool is_known_non_game(const char *name) {
     if (!name || !*name) return false;
     char lower[MAX_PROCESS_NAME];
-    int i = 0;
-    while (name[i] && i < (int)sizeof(lower) - 1) {
-        lower[i] = (char)tolower((unsigned char)name[i]);
-        i++;
-    }
-    lower[i] = '\0';
+    to_lower_copy(lower, sizeof(lower), name);
 
     static const char *list[] = {
+        /* Browsers */
         "firefox.exe", "chrome.exe", "msedge.exe", "opera.exe", "brave.exe",
-        "code.exe", "codep.exe",
+        "vivaldi.exe", "arc.exe", "zen.exe", "waterfox.exe", "librewolf.exe", "floorp.exe",
+
+        /* Media & audio players (often borderless / skinnable / topmost / DX-accelerated) */
+        "wacup.exe", "winamp.exe", "aimp.exe", "aimp64.exe", "foobar2000.exe", "musicbee.exe", "qmmp.exe",
+        "spotify.exe", "tidal.exe", "deezer.exe", "itunes.exe", "audacity.exe", "handbrake.exe",
+        "vlc.exe", "mpv.exe", "mpc-hc.exe", "mpc-hc64.exe", "mpc-be.exe", "mpc-be64.exe",
+        "potplayer.exe", "potplayer64.exe", "potplayermini64.exe", "potplayermini.exe", "wmplayer.exe",
+
+        /* Terminals & editors / IDEs */
+        "code.exe", "codep.exe", "cursor.exe", "windsurf.exe", "zed.exe",
         "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+        "alacritty.exe", "wezterm-gui.exe", "kitty.exe", "warp.exe",
+        "devenv.exe", "idea64.exe", "rider64.exe", "clion64.exe",
+        "sublime_text.exe", "notepad++.exe",
+
+        /* Windows shell & system utilities */
         "explorer.exe", "mstsc.exe",
-        "teams.exe", "zoom.exe", "slack.exe",
         "searchhost.exe", "searchapp.exe",
         "startmenuexperiencehost.exe",
         "shellexperiencehost.exe", "sihost.exe",
         "textinputhost.exe", "runtimebroker.exe",
         "taskhostw.exe", "applicationframehost.exe",
         "systemsettings.exe", "settingsapp.exe",
+        "taskmgr.exe", "procexp64.exe", "processhacker.exe", "systeminformer.exe",
+
+        /* Desktop customization & utilities */
         "rainmeter.exe",
-        "wallpaper64.exe", "wallpaper32.exe",
-        "discord.exe",
-        "spotify.exe",
+        "wallpaper64.exe", "wallpaper32.exe", "wallpaperui.exe",
+        "onedrive.exe",
+        "powertoys.exe", "translucenttb.exe", "windhawk.exe",
+        "everything.exe", "flow.launcher.exe",
+        "sharex.exe", "greenshot.exe", "flameshot.exe",
+        "xnviewmp.exe", "onecommander.exe", "totalcmd64.exe", "dopus.exe", "files.exe",
+        "7zfm.exe", "winrar.exe",
+
+        /* Communication & productivity */
+        "discord.exe", "teams.exe", "zoom.exe", "slack.exe",
+        "telegram.exe", "whatsapp.exe", "signal.exe", "element.exe",
+        "obsidian.exe", "notion.exe", "onenote.exe",
+        "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "thunderbird.exe", "soffice.bin",
+
+        /* Game launchers (launchers are not games themselves) */
         "steam.exe", "epicgameslauncher.exe", "battle.net.exe",
-        "devenv.exe",
-        "idea64.exe", "rider64.exe", "clion64.exe",
-        "sublime_text.exe",
-        "notepad++.exe",
-        "powertoys.exe",
-        "xnviewmp.exe",
-        "onecommander.exe",
+        "galaxyclient.exe", "gog galaxy.exe",
+        "eadesktop.exe", "ubisoftconnect.exe", "upc.exe",
+        "riotclientux.exe", "riotclientservices.exe",
+        "minecraftlauncher.exe", "prismlauncher.exe", "modrinth app.exe", "curseforge.exe",
+        "hytalelauncher.exe", "hytale-launcher.exe",
+        "playnite.desktopapp.exe",
+
+        /* Streaming, creative & hardware utilities */
+        "obs64.exe", "obs32.exe",
+        "blender.exe", "photoshop.exe", "gimp-2.10.exe", "gimp-3.exe",
+        "krita.exe", "paintdotnet.exe", "aseprite.exe", "figma.exe",
+        "postman.exe", "insomnia.exe", "dbeaver.exe", "gitkraken.exe", "fork.exe",
+        "msiafterburner.exe", "rtss.exe", "hwinfo64.exe", "cpuz.exe", "gpuz.exe",
+        "lghub.exe", "icue.exe", "razercentral.exe",
+        "nvcontainer.exe", "nvidia app.exe", "nvidia overlay.exe",
         NULL
     };
 
@@ -101,25 +153,21 @@ static bool is_known_non_game(const char *name) {
     return false;
 }
 
-static bool is_known_game(const char *name) {
+bool is_known_game(const char *name) {
     if (!name || !*name) return false;
     char lower[MAX_PROCESS_NAME];
-    int i = 0;
-    while (name[i] && i < (int)sizeof(lower) - 1) {
-        lower[i] = (char)tolower((unsigned char)name[i]);
-        i++;
-    }
-    lower[i] = '\0';
+    to_lower_copy(lower, sizeof(lower), name);
 
     static const char *list[] = {
-        "hytale.exe",
+        "hytale.exe", "hytaleclient.exe",
+        "minecraft.exe", "minecraft.windows.exe",
         "robloxplayerbeta.exe",
         "osu!.exe",
         "terraria.exe", "stardew valley.exe",
         "factorio.exe", "rimworldwin64.exe",
         "ck3.exe", "eu4.exe", "hoi4.exe", "stellaris.exe",
-        "pcsx2.exe", "dolphin.exe", "rpcs3.exe",
-        "yuzu.exe", "citra.exe",
+        "pcsx2.exe", "pcsx2-qt.exe", "dolphin.exe", "rpcs3.exe",
+        "yuzu.exe", "ryujinx.exe", "citra.exe", "cemu.exe", "retroarch.exe",
         "cs2.exe", "dota2.exe",
         "league of legends.exe", "valorant-win64-shipping.exe",
         "retrobat.exe",
@@ -134,22 +182,43 @@ static bool is_known_game(const char *name) {
     return false;
 }
 
-/* ── Blacklist ────────────────────────────────────────────────────────
- * A plain-text file (gamemode_blacklist.txt) listing process names,
- * one per line, that should never trigger game detection. */
+static bool is_known_game_window(const char *proc_name, const char *window_title) {
+    if (!proc_name || !*proc_name || !window_title || !*window_title)
+        return false;
 
-#define MAX_BLACKLIST_ENTRIES 64
+    char lower_proc[MAX_PROCESS_NAME];
+    to_lower_copy(lower_proc, sizeof(lower_proc), proc_name);
 
-static char user_blacklist[MAX_BLACKLIST_ENTRIES][MAX_PROCESS_NAME];
+    /* Minecraft Java Edition runs inside javaw.exe / java.exe */
+    if (strcmp(lower_proc, "javaw.exe") == 0 || strcmp(lower_proc, "java.exe") == 0) {
+        char lower_title[256];
+        to_lower_copy(lower_title, sizeof(lower_title), window_title);
+        if (strstr(lower_title, "minecraft") != NULL)
+            return true;
+    }
+
+    return false;
+}
+
+/* ── User Lists (Blacklist / Whitelist) ─────────────────────────────── */
+
+#define MAX_LIST_ENTRIES 256
+
+static char user_blacklist[MAX_LIST_ENTRIES][MAX_PROCESS_NAME];
 static int  user_blacklist_count = 0;
 
-void blacklist_load(const char *path) {
-    user_blacklist_count = 0;
+static char user_whitelist[MAX_LIST_ENTRIES][MAX_PROCESS_NAME];
+static int  user_whitelist_count = 0;
+
+static int load_list_file(const char *path,
+                          char dst_list[][MAX_PROCESS_NAME],
+                          int max_entries) {
+    int count = 0;
     FILE *f = fopen(path, "r");
-    if (!f) return;
+    if (!f) return 0;
 
     char line[512];
-    while (fgets(line, sizeof(line), f) && user_blacklist_count < MAX_BLACKLIST_ENTRIES) {
+    while (fgets(line, sizeof(line), f) && count < max_entries) {
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
 
@@ -162,28 +231,59 @@ void blacklist_load(const char *path) {
 
         if (*p == '\0') continue;
 
-        char *dst = user_blacklist[user_blacklist_count];
-        int i = 0;
-        while (p[i] && i < MAX_PROCESS_NAME - 1) {
-            dst[i] = (char)tolower((unsigned char)p[i]);
-            i++;
+        char lower[MAX_PROCESS_NAME];
+        to_lower_copy(lower, sizeof(lower), p);
+
+        /* Skip duplicate entries in file */
+        bool dup = false;
+        for (int j = 0; j < count; j++) {
+            if (strcmp(dst_list[j], lower) == 0) {
+                dup = true;
+                break;
+            }
         }
-        dst[i] = '\0';
-        user_blacklist_count++;
+        if (dup) continue;
+
+        strcpy(dst_list[count], lower);
+        count++;
     }
     fclose(f);
+    return count;
 }
 
-static bool is_user_blacklisted(const char *name) {
+int blacklist_load(const char *path) {
+    user_blacklist_count = load_list_file(path, user_blacklist, MAX_LIST_ENTRIES);
+    return user_blacklist_count;
+}
+
+int whitelist_load(const char *path) {
+    user_whitelist_count = load_list_file(path, user_whitelist, MAX_LIST_ENTRIES);
+    return user_whitelist_count;
+}
+
+int blacklist_get_count(void) {
+    return user_blacklist_count;
+}
+
+const char *blacklist_get_entry(int index) {
+    if (index < 0 || index >= user_blacklist_count) return NULL;
+    return user_blacklist[index];
+}
+
+int whitelist_get_count(void) {
+    return user_whitelist_count;
+}
+
+const char *whitelist_get_entry(int index) {
+    if (index < 0 || index >= user_whitelist_count) return NULL;
+    return user_whitelist[index];
+}
+
+bool is_user_blacklisted(const char *name) {
     if (!name || !*name || user_blacklist_count == 0)
         return false;
     char lower[MAX_PROCESS_NAME];
-    int i = 0;
-    while (name[i] && i < MAX_PROCESS_NAME - 1) {
-        lower[i] = (char)tolower((unsigned char)name[i]);
-        i++;
-    }
-    lower[i] = '\0';
+    to_lower_copy(lower, sizeof(lower), name);
     for (int j = 0; j < user_blacklist_count; j++) {
         if (strcmp(lower, user_blacklist[j]) == 0)
             return true;
@@ -191,44 +291,220 @@ static bool is_user_blacklisted(const char *name) {
     return false;
 }
 
-/* ── Whitelist ────────────────────────────────────────────────────────
- * A plain-text file (gamemode_whitelist.txt) listing process names,
- * one per line, that should always trigger game detection. */
+bool is_user_whitelisted(const char *name) {
+    if (!name || !*name || user_whitelist_count == 0)
+        return false;
+    char lower[MAX_PROCESS_NAME];
+    to_lower_copy(lower, sizeof(lower), name);
+    for (int j = 0; j < user_whitelist_count; j++) {
+        if (strcmp(lower, user_whitelist[j]) == 0)
+            return true;
+    }
+    return false;
+}
 
-#define MAX_WHITELIST_ENTRIES 64
+ProcessListStatus detector_get_process_status(const char *name) {
+    if (!name || !*name) return PROC_STATUS_NONE;
+    if (is_user_whitelisted(name)) return PROC_STATUS_WHITELIST;
+    if (is_user_blacklisted(name)) return PROC_STATUS_BLACKLIST;
+    if (is_known_game(name))       return PROC_STATUS_BUILTIN_GAME;
+    if (is_known_non_game(name))   return PROC_STATUS_BUILTIN_IGNORE;
+    return PROC_STATUS_NONE;
+}
 
-static char whitelist[MAX_WHITELIST_ENTRIES][MAX_PROCESS_NAME];
-static int  whitelist_count = 0;
+bool list_ensure_file(const char *path, bool is_whitelist) {
+    if (!path || !*path) return false;
+    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
+        return true;
 
-void whitelist_load(const char *path) {
-    whitelist_count = 0;
-    FILE *f = fopen(path, "r");
-    if (!f) return;
+    FILE *f = fopen(path, "w");
+    if (!f) return false;
 
-    char line[512];
-    while (fgets(line, sizeof(line), f) && whitelist_count < MAX_WHITELIST_ENTRIES) {
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-
-        if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0')
-            continue;
-
-        char *end = p + strlen(p) - 1;
-        while (end >= p && (*end == '\n' || *end == '\r' || *end == ' ' || *end == '\t'))
-            *end-- = '\0';
-
-        if (*p == '\0') continue;
-
-        char *dst = whitelist[whitelist_count];
-        int i = 0;
-        while (p[i] && i < MAX_PROCESS_NAME - 1) {
-            dst[i] = (char)tolower((unsigned char)p[i]);
-            i++;
-        }
-        dst[i] = '\0';
-        whitelist_count++;
+    if (is_whitelist) {
+        fprintf(f,
+            "# Optional whitelist - place this file next to the .exe to use it.\n"
+            "# Process names listed here will always trigger game mode.\n"
+            "# One per line, case-insensitive. Lines starting with # are ignored.\n"
+            "#\n"
+            "# Example:\n"
+            "# minecraft.exe\n"
+            "# pcsx2.exe\n");
+    } else {
+        fprintf(f,
+            "# Optional blacklist - place this file next to the .exe to use it.\n"
+            "# Process names listed here will never trigger game mode.\n"
+            "# One per line, case-insensitive. Lines starting with # are ignored.\n"
+            "#\n"
+            "# Example:\n"
+            "# wallpaper64.exe\n"
+            "# spotify.exe\n");
     }
     fclose(f);
+    return true;
+}
+
+bool list_add_entry(const char *path, const char *proc_name, bool is_whitelist) {
+    if (!path || !*path || !proc_name || !*proc_name)
+        return false;
+
+    char target[MAX_PROCESS_NAME];
+    to_lower_copy(target, sizeof(target), proc_name);
+    if (!target[0]) return false;
+
+    if (!list_ensure_file(path, is_whitelist))
+        return false;
+
+    /* Check if already present and whether file ends with newline */
+    bool needs_newline = false;
+    FILE *rf = fopen(path, "rb");
+    if (rf) {
+        char line[512];
+        while (fgets(line, sizeof(line), rf)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p != '#' && *p != '\n' && *p != '\r' && *p != '\0') {
+                char *end = p + strlen(p) - 1;
+                while (end >= p && (*end == '\n' || *end == '\r' || *end == ' ' || *end == '\t'))
+                    *end-- = '\0';
+                char existing[MAX_PROCESS_NAME];
+                to_lower_copy(existing, sizeof(existing), p);
+                if (strcmp(existing, target) == 0) {
+                    fclose(rf);
+                    return true;
+                }
+            }
+        }
+        if (fseek(rf, -1, SEEK_END) == 0) {
+            int last = fgetc(rf);
+            if (last != '\n' && last != EOF)
+                needs_newline = true;
+        }
+        fclose(rf);
+    }
+
+    FILE *af = fopen(path, "a");
+    if (!af) return false;
+    if (needs_newline) fputc('\n', af);
+    fprintf(af, "%s\n", target);
+    fclose(af);
+    return true;
+}
+
+bool list_remove_entry(const char *path, const char *proc_name) {
+    if (!path || !*path || !proc_name || !*proc_name)
+        return false;
+
+    FILE *rf = fopen(path, "rb");
+    if (!rf) return false;
+
+    char target[MAX_PROCESS_NAME];
+    to_lower_copy(target, sizeof(target), proc_name);
+
+    char tmp_path[MAX_PATH * 2 + 8];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+
+    FILE *wf = fopen(tmp_path, "wb");
+    if (!wf) {
+        fclose(rf);
+        return false;
+    }
+
+    bool removed = false;
+    char line[512];
+    while (fgets(line, sizeof(line), rf)) {
+        char copy[512];
+        strncpy(copy, line, sizeof(copy) - 1);
+        copy[sizeof(copy) - 1] = '\0';
+
+        char *p = copy;
+        while (*p == ' ' || *p == '\t') p++;
+        bool match = false;
+        if (*p != '#' && *p != '\n' && *p != '\r' && *p != '\0') {
+            char *end = p + strlen(p) - 1;
+            while (end >= p && (*end == '\n' || *end == '\r' || *end == ' ' || *end == '\t'))
+                *end-- = '\0';
+            char entry[MAX_PROCESS_NAME];
+            to_lower_copy(entry, sizeof(entry), p);
+            if (strcmp(entry, target) == 0)
+                match = true;
+        }
+
+        if (match) {
+            removed = true;
+        } else {
+            fputs(line, wf);
+        }
+    }
+
+    fclose(rf);
+    fclose(wf);
+
+    if (removed) {
+        if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileA(tmp_path);
+            return false;
+        }
+    } else {
+        DeleteFileA(tmp_path);
+    }
+    return removed;
+}
+
+bool detector_classify(const DetectContext *ctx) {
+    if (!ctx || !ctx->processName || !ctx->processName[0])
+        return false;
+
+    if (ctx->isMinimized)
+        return false;
+
+    /* User lists take priority over built-in lists and heuristics.
+     * Whitelist takes priority over blacklist. */
+    if (is_user_whitelisted(ctx->processName))
+        return true;
+
+    if (is_user_blacklisted(ctx->processName))
+        return false;
+
+    /* Known games (including windowed games like Hytale & Minecraft) */
+    if (is_known_game(ctx->processName))
+        return true;
+
+    if (is_known_game_window(ctx->processName, ctx->windowTitle))
+        return true;
+
+    if (is_known_non_game(ctx->processName))
+        return false;
+
+    /* Tool windows (mini-players like WACUP, floating widgets, overlays)
+     * should not trigger game mode heuristically. */
+    if (ctx->isToolWindow)
+        return false;
+
+    bool fullscreen      = (ctx->flags & GAME_FLAG_FULLSCREEN) != 0;
+    bool no_caption      = (ctx->flags & GAME_FLAG_NO_CAPTION) != 0;
+    bool has_dx          = (ctx->flags & GAME_FLAG_DX_LOADED) != 0;
+    bool has_game_signal = (ctx->flags & (GAME_FLAG_HAS_GINPUT | GAME_FLAG_GAME_ENGINE)) != 0;
+
+    bool reasonable_size = (ctx->winWidth >= 480 && ctx->winHeight >= 360);
+    bool near_fullscreen = (ctx->monWidth > 0 && ctx->monHeight > 0 &&
+                            ctx->winWidth >= (ctx->monWidth * 85) / 100 &&
+                            ctx->winHeight >= (ctx->monHeight * 85) / 100);
+
+    /* Fullscreen borderless/exclusive game.
+     * If module inspection failed (e.g. kernel anti-cheat), trust fullscreen+borderless. */
+    if (fullscreen && no_caption && (has_dx || !ctx->modulesChecked))
+        return true;
+
+    /* Near-fullscreen borderless 3D window (e.g. borderless windowed above taskbar) */
+    if (near_fullscreen && no_caption && has_dx)
+        return true;
+
+    /* Windowed game with borders: loaded dedicated game-input (XInput/DInput)
+     * or game engine/runtime libs (Unity, LWJGL, Steam API, EOS, FMOD, SDL, OpenAL). */
+    if (reasonable_size && has_game_signal)
+        return true;
+
+    return false;
 }
 
 bool detect_game(GameInfo *info) {
@@ -236,7 +512,7 @@ bool detect_game(GameInfo *info) {
     memset(info, 0, sizeof(*info));
 
     HWND hwnd = GetForegroundWindow();
-    if (!hwnd || !IsWindowVisible(hwnd))
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         return false;
 
     GetWindowThreadProcessId(hwnd, &info->pid);
@@ -259,14 +535,20 @@ bool detect_game(GameInfo *info) {
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfo(hm, &mi)) return false;
 
+    int win_w = wr.right - wr.left;
+    int win_h = wr.bottom - wr.top;
+    int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+    int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+
     bool fullscreen =
         wr.left   <= mi.rcMonitor.left   &&
         wr.top    <= mi.rcMonitor.top    &&
         wr.right  >= mi.rcMonitor.right  &&
         wr.bottom >= mi.rcMonitor.bottom;
 
-    bool no_caption = !(style & WS_CAPTION) && !(style & WS_THICKFRAME);
-    bool topmost    = (exStyle & WS_EX_TOPMOST) != 0;
+    bool no_caption  = !(style & WS_CAPTION) && !(style & WS_THICKFRAME);
+    bool topmost     = (exStyle & WS_EX_TOPMOST) != 0;
+    bool tool_window = (exStyle & WS_EX_TOOLWINDOW) != 0;
 
     /* ── Process info ──────────────────────────────────────────
      * Try limited rights first (works even for elevated/system processes).
@@ -312,62 +594,35 @@ bool detect_game(GameInfo *info) {
         }
     }
 
-    /* Module enumeration (may fail for protected processes). */
+    /* Module enumeration (may fail for protected/anti-cheat processes). */
+    bool modules_checked = false;
     hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
                            FALSE, info->pid);
     if (hProcess) {
-        check_process_modules(hProcess, &info->flags);
+        modules_checked = check_process_modules(hProcess, &info->flags);
         CloseHandle(hProcess);
     }
 
     if (!info->processName[0])
         strcpy(info->processName, "unknown");
 
-    if (fullscreen)            info->flags |= GAME_FLAG_FULLSCREEN;
-    if (no_caption)            info->flags |= GAME_FLAG_NO_CAPTION;
-    if (topmost)               info->flags |= GAME_FLAG_TOPMOST;
+    if (fullscreen) info->flags |= GAME_FLAG_FULLSCREEN;
+    if (no_caption) info->flags |= GAME_FLAG_NO_CAPTION;
+    if (topmost)    info->flags |= GAME_FLAG_TOPMOST;
 
     info->hwnd = hwnd;
 
-    /* Whitelist check: force game mode for explicitly listed processes.
-     * Runs before the blacklist so user entries override it. */
-    if (whitelist_count > 0) {
-        char lower[MAX_PROCESS_NAME];
-        int i = 0;
-        while (info->processName[i] && i < MAX_PROCESS_NAME - 1) {
-            lower[i] = (char)tolower((unsigned char)info->processName[i]);
-            i++;
-        }
-        lower[i] = '\0';
-        for (int j = 0; j < whitelist_count; j++) {
-            if (strcmp(lower, whitelist[j]) == 0)
-                return true;
-        }
-    }
+    DetectContext ctx;
+    ctx.processName    = info->processName;
+    ctx.windowTitle    = info->windowTitle;
+    ctx.flags          = info->flags;
+    ctx.winWidth       = win_w;
+    ctx.winHeight      = win_h;
+    ctx.monWidth       = mon_w;
+    ctx.monHeight      = mon_h;
+    ctx.isToolWindow   = tool_window;
+    ctx.isMinimized    = false;
+    ctx.modulesChecked = modules_checked;
 
-    if (is_known_game(info->processName))
-        return true;
-
-    if (is_known_non_game(info->processName))
-        return false;
-
-    if (is_user_blacklisted(info->processName))
-        return false;
-
-    if (fullscreen && no_caption)
-        return true;
-
-    if (no_caption && (info->flags & GAME_FLAG_DX_LOADED))
-        return true;
-
-    if (topmost && no_caption)
-        return true;
-
-    /* Windowed game with borders: loaded game-input APIs
-     * (XInput, DirectInput) or GPU vendor libs (NVAPI, AGS).
-     * XInput/DInput are almost exclusively used by games. */
-    if (info->flags & GAME_FLAG_HAS_GINPUT)
-        return true;
-
-    return false;
+    return detector_classify(&ctx);
 }

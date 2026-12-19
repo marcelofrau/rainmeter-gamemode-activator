@@ -73,13 +73,16 @@ if (-not (Test-Path -Path $distDir)) {
 }
 
 $cflags = @("-Wall", "-Wextra", "-std=c11", "-I.")
+$mkrFlags = @("-O2", "-std=c11", "-mwindows")
 if (-not $NoStrip) {
     $cflags += "-O2"
+    $cflags += "-s"
+    $mkrFlags += "-s"
 }
 
 # Marker process (gamemode_active.exe)
 Write-Host "Compiling: $markerName"
-& gcc -O2 -std=c11 -mwindows -o $markerPath (Join-Path $srcDir "gamemode_active.c")
+& gcc @mkrFlags -o $markerPath (Join-Path $srcDir "gamemode_active.c")
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Marker build failed"
     exit 1
@@ -92,12 +95,20 @@ Write-Host ""
 Write-Host "Compiling: $targetName"
 Write-Host ""
 
-& gcc @cflags "-DVERSION=`"$version`"" -o $targetPath `
+$versionDefine = if ($PSVersionTable.PSVersion.Major -lt 7) {
+    "-DVERSION=\`"$version\`""
+} else {
+    "-DVERSION=`"$version`""
+}
+
+& gcc @cflags $versionDefine -o $targetPath `
     (Join-Path $srcDir "main.c") `
     (Join-Path $srcDir "detector.c") `
     (Join-Path $srcDir "logger.c") `
+    (Join-Path $srcDir "process_mgr.c") `
+    (Join-Path $srcDir "about_dlg.c") `
     $resOutput `
-    -lgdi32 -lpsapi -mwindows
+    -lgdi32 -lpsapi -lcomctl32 -lshell32 -lm -mwindows
 
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Main build failed"
